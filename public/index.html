@@ -11,12 +11,33 @@
 <body>
   <header class="top">
     <div class="wrap">
-      <h1>Curriculum Finder</h1>
-      <p class="sub"><span id="center"></span><span id="libinfo">Loading the library…</span></p>
+      <div>
+        <h1>Curriculum Finder</h1>
+        <p class="sub"><span id="center"></span><span id="libinfo">Loading…</span></p>
+      </div>
+      <button type="button" id="signOut" class="link" hidden>Sign out</button>
     </div>
   </header>
 
   <main class="wrap" id="main">
+    <section id="signIn" class="signin" hidden>
+      <h2>Staff sign-in</h2>
+      <form id="signInForm">
+        <!-- Only so a password manager has a name to save the password under. -->
+        <input type="text" name="username" value="Curriculum Finder staff" autocomplete="username"
+               class="visually-hidden" tabindex="-1" aria-hidden="true" readonly>
+        <label for="password">Password</label>
+        <div class="signin-row">
+          <input id="password" name="password" type="password" autocomplete="current-password"
+                 autocapitalize="none" spellcheck="false" maxlength="200" required>
+          <button type="submit" class="primary" id="signInButton">Sign in</button>
+        </div>
+      </form>
+      <p id="signInNote" class="status" role="status"></p>
+      <p class="hint">This browser stays signed in for 30 days. On a shared computer, use Sign out when you're done.</p>
+    </section>
+
+    <div id="finder" hidden>
     <form id="searchForm" class="search" role="search">
       <input id="q" type="search" autocomplete="off" spellcheck="false" aria-label="Search the curriculum"
              placeholder="A topic, a skill or a code, like “adding fractions” or PK-0186">
@@ -58,6 +79,7 @@
         example problem (“marbles in a bag”) finds the worksheet, with the page it's on. A code like
         <code>pk 186</code> or <code>FO-0023</code> goes straight to that document.</p>
     </section>
+    </div>
   </main>
 </body>
 </html>

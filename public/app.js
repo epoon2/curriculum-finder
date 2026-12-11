@@ -1,7 +1,8 @@
 /*
-  The Curriculum Finder page: loads the library from /api/library (private, staff
-  sign-in only), searches it as you type, and turns pictures (chosen, pasted or
-  dropped) into a search through /api/read-image. After the library, it loads the
+  The Curriculum Finder page: asks /api/session whether this browser is signed in
+  (showing the staff password form if not), then loads the library from /api/library
+  (private, staff sign-in only), searches it as you type, and turns pictures (chosen,
+  pasted or dropped) into a search through /api/read-image. After the library, it loads the
   PDFs' text from /api/text (if it has been uploaded) to search inside the PDFs too;
   a card found that way shows the page and the line that matched, and Open PDF
   opens at that page. Everything is built with textContent, never innerHTML, so
@@ -30,7 +31,9 @@ const el = (tag, attrs = {}, ...children) => {
 };
 
 const state = { index: null, results: [], shown: 0, boostTags: [], pdfs: new Set(),
-  platform: 'the curriculum system', docUrl: '', textDocs: 0 };
+  platform: 'the curriculum system', docUrl: '', textDocs: 0,
+  open: false,             // the finder is showing (signed in)
+  password: false };       // the finder's own password sign-in is switched on
 const TEXT_BATCH = 40;           // documents' text indexed per step, so typing stays smooth
 
 async function loadLibrary() {
@@ -253,6 +256,10 @@ async function readShot(shot) {
     const type = res.headers.get('content-type') || '';
     if (!type.includes('json')) throw new Error('Your sign-in may have expired. Reload the page and try again.');
     const reply = await res.json();
+    if (res.status === 401 && state.password) {      // the 30 days ran out, or the password was changed
+      showSignIn('Your sign-in has ended. Sign in again, then add the picture again.');
+      throw new Error('Sign in again, then add this picture again.');
+    }
     if (!res.ok) throw new Error(reply.error || 'The image could not be read.');
     shot.reading = reply.reading;
     shot.status = 'done';
@@ -265,6 +272,7 @@ async function readShot(shot) {
 }
 
 function addImages(list) {
+  if (!state.open) return;             // the sign-in form is showing
   const files = imageFiles(list);
   if (!files.length) { $('status').textContent = 'That is not an image.'; return; }
   const room = MAX_IMAGES - state.shots.length;
@@ -408,13 +416,83 @@ function wire() {
     if (files.length) addImages(files);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === '/' && document.activeElement !== $('q')) { e.preventDefault(); $('q').focus(); }
+    if (e.key === '/' && state.open && document.activeElement !== $('q')) { e.preventDefault(); $('q').focus(); }
+  });
+  $('signInForm').addEventListener('submit', signIn);
+  $('signOut').addEventListener('click', signOut);
+}
+
+/* --- sign-in -------------------------------------------------------------------- */
+/*
+  Staff get in one of two ways (lib/signin.js): through Cloudflare Access, which
+  signs them in before this page ever loads, or with the finder's own password, typed
+  here once and remembered by a cookie this script cannot read. /api/session says
+  which applies to this browser.
+*/
+function showSignIn(note = '') {
+  state.open = false;
+  $('finder').hidden = true;
+  $('signOut').hidden = true;
+  $('signIn').hidden = false;
+  $('signInNote').textContent = note;
+  if (!state.index) $('libinfo').textContent = 'Staff only';
+  $('password').focus();
+}
+
+function openFinder(session) {
+  state.open = true;
+  $('signIn').hidden = true;
+  $('finder').hidden = false;
+  $('signOut').hidden = session.via !== 'password';
+  if (state.index) { $('q').focus(); return; }      // signed in again on a page that was already loaded
+  $('libinfo').textContent = 'Loading the library…';
+  loadPdfCodes();
+  loadLibrary().then(() => { $('q').focus(); run(); loadText(); }).catch((err) => {
+    $('libinfo').textContent = 'library not loaded';
+    $('status').textContent = [session.problem, err.message].filter(Boolean).join(' ');
   });
 }
 
+async function signIn(e) {
+  e.preventDefault();
+  const box = $('password'), button = $('signInButton'), note = $('signInNote');
+  if (button.disabled) return;
+  button.disabled = true;
+  note.textContent = 'Signing in…';
+  try {
+    let res;
+    try {
+      res = await fetch('api/session', { method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: box.value }) });
+    } catch { throw new Error('The finder could not be reached. Check the connection and try again.'); }
+    const reply = (res.headers.get('content-type') || '').includes('json') ? await res.json().catch(() => ({})) : {};
+    if (!res.ok || !reply.signedIn) throw new Error(reply.error || 'Sign-in did not work. Try again.');
+    box.value = '';
+    note.textContent = '';
+    openFinder(reply);
+  } catch (err) {
+    note.textContent = err.message;
+    box.select();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function signOut() {
+  try { await fetch('api/session', { method: 'DELETE', credentials: 'same-origin' }); } catch { /* reload shows where things stand */ }
+  location.reload();
+}
+
+async function start() {
+  let session = {};
+  try {
+    const res = await fetch('api/session', { credentials: 'same-origin' });
+    if ((res.headers.get('content-type') || '').includes('json')) session = await res.json();
+  } catch { /* not reachable: loading the library below says so */ }
+  state.password = Boolean(session.password);
+  if (!session.signedIn && session.password) showSignIn();
+  else openFinder(session);
+}
+
 wire();
-loadPdfCodes();
-loadLibrary().then(() => { $('q').focus(); run(); loadText(); }).catch((err) => {
-  $('libinfo').textContent = 'library not loaded';
-  $('status').textContent = err.message;
-});
+start();
