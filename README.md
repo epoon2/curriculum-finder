@@ -13,9 +13,10 @@ bucket and is served only to signed-in staff. The tests run on a small made-up
 library (`tests/sample_library.json`).
 
 - **Where it runs:** Cloudflare Pages, Pages Functions and R2, all on free plans.
-- **Who can open it:** only the staff emails on a Cloudflare Access list, each signing
-  in with a one-time code emailed to them. Everyone else gets a sign-in screen and
-  never sees the page, the library or a PDF.
+- **Who can open it:** only staff who sign in. Either with one staff password, typed
+  once and remembered by the browser for 30 days, or through Cloudflare Access, where
+  each staff email gets a one-time code. Without a sign-in the page shows a password
+  box and nothing else: no library, no PDF.
 - **Image search:** a vision model says what math the photo shows, and that becomes
   the search. By default it's Gemma 4 on Cloudflare Workers AI (free within a daily
   allowance; the photo stays inside Cloudflare); Claude can be used instead with an
@@ -24,12 +25,13 @@ library (`tests/sample_library.json`).
 ## How it works
 
 ```
-staff browser ──► Cloudflare Access (email + one-time code)
+staff browser ──► sign-in: the staff password (a cookie), or Cloudflare Access
                         │
                         ▼
                  Cloudflare Pages
                   ├─ public/          the page: HTML, JS, CSS (no curriculum in it)
                   └─ functions/api/
+                       ├─ session      the password sign-in (in, out, who is here)
                        ├─ library      GET  library.json ─┐
                        ├─ text         GET  the PDFs' text┤
                        ├─ pdfs         GET  which codes have a PDF
@@ -51,11 +53,16 @@ staff browser ──► Cloudflare Access (email + one-time code)
   library already answers, and finds pages for words only the PDFs have. Without it
   (not uploaded yet, or a browser too old to unzip) the page searches the library as
   before.
-- **Every server route checks the sign-in itself.** Access sits in front of the site,
-  and on top of that each route verifies the Access token (its RS256 signature
-  against the team's public keys, its audience and its expiry; `lib/access.js`)
-  before it reads anything. If Access were switched off by mistake, or a hostname
-  were left out of it, the routes would still refuse to answer.
+- **Every server route checks the sign-in itself** before it reads anything
+  (`lib/signin.js`). It accepts the finder's own cookie, given for the right password
+  and signed so it can't be made up or altered, or a Cloudflare Access token (its
+  RS256 signature against the team's public keys, its audience and its expiry;
+  `lib/access.js`). With neither set up, or with Access switched off by mistake, the
+  routes refuse to answer: the site is never open by accident.
+- **Wrong passwords are counted.** Five from one network, or 60 from everywhere,
+  within 10 minutes, and sign-in waits for those 10 minutes to end. Each try is
+  counted before the password is looked at, so sending many guesses at once doesn't
+  get around it.
 - **The bucket has no public address.** No r2.dev URL and no custom domain: the only
   way to an object is through the routes above. The PDF route accepts only document
   codes (`PK-0186-00`), so nothing else in the bucket can be reached with it.
@@ -71,12 +78,14 @@ staff browser ──► Cloudflare Access (email + one-time code)
 | `public/index.html`, `app.js`, `style.css` | The page |
 | `public/search.js` | The search (word families, BM25 ranking, code lookup) |
 | `public/_headers` | Security headers: the page can only talk to its own site, can't be framed, isn't indexed |
+| `functions/api/session.js` | `/api/session`: sign in with the password, sign out, and whether this browser is signed in |
 | `functions/api/library.js` | `GET /api/library`: the library, from the bucket |
 | `functions/api/text.js` | `GET /api/text`: the PDFs' text, from the bucket (served gzipped, as uploaded) |
 | `functions/api/pdfs.js` | `GET /api/pdfs`: which codes have a PDF, so only those cards get the link |
 | `functions/api/pdf/[code].js` | `GET /api/pdf/<code>`: one PDF, with byte ranges for the browser's viewer |
 | `functions/api/read-image.js` | `POST /api/read-image`: the image reader |
-| `lib/access.js` | Verifies the Cloudflare Access sign-in token, for every route |
+| `lib/signin.js` | The sign-in every route checks: the staff password, its cookie and the wrong-try limits, or Cloudflare Access |
+| `lib/access.js` | Verifies a Cloudflare Access sign-in token |
 | `lib/library.js`, `lib/pdf.js`, `lib/reader.js` | What the routes do (`lib/library.js` serves both the library and the text) |
 | `tools/build_library.py` | Turns the curriculum system's library export (.xlsx) into `library.json` |
 | `tools/upload_curriculum.py` | Uploads `library.json` and the PDFs from the center's computer to the bucket |
@@ -108,17 +117,51 @@ or text pulled out of them; `.gitignore` keeps them out if you use git.
    - Framework preset: **None**
    - Build command: leave **empty**
    - Build output directory: `public`
-4. **Save and Deploy.** The page loads for anyone at this moment, but it has no
-   library to show until step 6, and step 3 locks it.
+4. **Save and Deploy.** The page loads for anyone at this moment, but it has nothing
+   to show: until a sign-in is set up (step 3) every route refuses, and there is no
+   library until step 6.
 
-### 3. Cloudflare Access: staff-only sign-in
+### 3. Staff sign-in
+
+Pick one. Both keep everyone else out; they differ in what staff do.
+
+| | Staff password | Cloudflare Access |
+| --- | --- | --- |
+| Signing in | Type one shared password | Type your email, wait for a code, type the code |
+| How often | Once per browser every 30 days | As often as the session duration you set |
+| Removing one person | Change the password (everyone signs in again) | Take their email off the list |
+| Setup | One secret (step 5) | A Zero Trust application and a list of emails |
+
+#### 3a. The staff password
+
+1. Choose a password of **at least 12 characters** that isn't used anywhere else.
+   Three or four unrelated words are easy to type and hard to guess. With fewer than
+   12 characters, password sign-in stays off and the page says so.
+2. Add it in step 5 as the **Secret** `FINDER_PASSWORD`, and redeploy as that step says.
+3. That's all. The page shows **Staff sign-in**; the right password opens the finder
+   and that browser stays signed in for 30 days. **Sign out** (top right) ends it
+   early, which is worth doing on a shared computer.
+
+To change the password, edit the secret and redeploy: every browser is signed out and
+needs the new one. Password sign-in keeps two small files in the bucket, under
+`signin/`: a random key the cookies are signed with, and the count of wrong tries.
+Deleting `signin/key` signs everyone out too (within 10 minutes).
+
+**Moving a site from email codes to the password.** Add `FINDER_PASSWORD` and redeploy
+first; nothing changes for staff yet, because Access still answers first. Then open
+**Zero Trust → Access controls → Applications →** the finder's application **→ Edit**
+and remove the hostname `<project>.pages.dev` (leave `*.<project>.pages.dev`, so
+preview addresses stay behind Access), and any custom domain you want on the password.
+From then on the site shows the password box. To go back, add the hostname again.
+
+#### 3b. Cloudflare Access: a code by email
 
 1. Open **Zero Trust**. The first time, it asks for a team name and a plan: choose
    **Free** (up to 50 users). It asks for payment details even on the Free plan; it
    doesn't charge them.
 2. **Zero Trust → Settings → Authentication → Login methods:** make sure
    **One-time PIN** is listed. If not, **Add new → One-time PIN**.
-3. **Zero Trust → Access → Applications → Add an application → Self-hosted.**
+3. **Zero Trust → Access controls → Applications → Add an application → Self-hosted.**
    - Application name: `Curriculum Finder`
    - Session duration: `1 week` (how often staff re-enter a code; shorter is stricter)
    - Add **two** public hostnames:
@@ -135,6 +178,9 @@ or text pulled out of them; `.gitignore` keeps them out if you use git.
    ends in `.cloudflareaccess.com`). Both go into step 5.
 
 To add or remove staff later, edit the `Staff` policy. No upload is needed.
+
+Access stands in front of the whole address, so an address behind Access never shows
+the password box: staff there sign in with the code, whatever `FINDER_PASSWORD` is.
 
 ### 4. Image search: Workers AI (free)
 
@@ -156,8 +202,9 @@ for **Production**:
 
 | Name | Type | Value |
 | --- | --- | --- |
-| `ACCESS_TEAM_DOMAIN` | Text | your team domain, like `yourteam.cloudflareaccess.com` |
-| `ACCESS_AUD` | Text | the AUD tag from step 3 |
+| `FINDER_PASSWORD` | **Secret** | *for the staff password (3a)*: the password, at least 12 characters |
+| `ACCESS_TEAM_DOMAIN` | Text | *for Cloudflare Access (3b)*: your team domain, like `yourteam.cloudflareaccess.com` |
+| `ACCESS_AUD` | Text | *for Cloudflare Access (3b)*: the AUD tag from step 3 |
 | `AI_MODEL` | Text | *optional*; another Workers AI vision model |
 | `ANTHROPIC_API_KEY` | **Secret** | *only for Claude*: the key from step 4 |
 | `MODEL` | Text | *optional, Claude only*; leave it out for `claude-haiku-5-5` |
@@ -260,8 +307,9 @@ listed by `extract_text.py` and can't be searched inside.
 
 **e. Check it's private (signed out)**
 
-In a private window, with no sign-in, each of these must show the Cloudflare Access
-sign-in screen, never the library, a list or a PDF:
+In a private window, with no sign-in, none of these may show the library, a list or a
+PDF. With the staff password each answers `Sign in at the finder first.` (status
+`401`); behind Cloudflare Access each shows the Access sign-in screen instead:
 
 - `https://<project>.pages.dev/api/library`
 - `https://<project>.pages.dev/api/text`
@@ -271,7 +319,8 @@ sign-in screen, never the library, a list or a PDF:
   `https://<id>.<project>.pages.dev` link), and on any custom domain
 
 Or in PowerShell: `curl.exe -sI https://<project>.pages.dev/api/library` should answer
-a redirect (`302`, with a `location:` on `cloudflareaccess.com`), never `200`.
+`401` (staff password) or a redirect (`302`, with a `location:` on
+`cloudflareaccess.com`, behind Access), never `200`.
 
 Then sign in normally. The header shows your center's name and the library's size;
 cards with a PDF have **Open PDF**. If the page says the library isn't connected, the
@@ -330,7 +379,9 @@ and nothing is redeployed.
   typing searches runs in the browser and uses none.
 - **R2:** free within 10 GB stored, 1 million writes and listings and 10 million reads
   a month, and R2 never charges for downloads. A library of about 1,200 PDFs is
-  around 0.5 GB; the first upload is about 1,200 writes.
+  around 0.5 GB; the first upload is about 1,200 writes. A password sign-in is two
+  small writes, and wrong tries stop being written once the limit is reached (at most
+  60 every 10 minutes), so guessing can't run up a bill.
 - **Image reading with Workers AI:** free within Workers AI's daily allowance (10,000
   "neurons" a day on the free plan). A photo read by Gemma 4 uses a small fraction of
   that, so a center's searches fit comfortably; once the day's allowance is used up,
@@ -350,11 +401,18 @@ and nothing is redeployed.
   Pages settings, nothing in this repo or the browser. With Workers AI there is no
   key at all, and the photo doesn't leave Cloudflare. The R2 upload key is used only on
   the center's computer, from the PowerShell window, and never saved.
-- Every route verifies the Access sign-in token itself before reading the bucket or
-  running a model (see How it works).
+- Every route verifies the sign-in itself before reading the bucket or running a model
+  (see How it works).
+- The staff password lives only as a secret in the Pages settings. It is never in
+  the repo, the page or the bucket. The sign-in cookie can't be read by scripts
+  (`HttpOnly`), travels only over HTTPS, and holds an expiry and a signature, nothing
+  else. Wrong tries are counted per network as keyed hashes, not as addresses.
+  **Sign out** also clears the PDFs that browser had saved.
+- A shared password is only as private as the people who know it: change it when
+  someone who had it leaves.
 - The bucket has no public address. The PDF route looks up only document codes and
   answers `noindex`; the library and text routes answer only `library.json` and
-  `text.json.gz`.
+  `text.json.gz`. No route can read the sign-in's own two files.
 - `public/_headers` stops the page from contacting any other site, keeps it out of
   search engines and blocks other sites from framing it.
 - Bindings and settings are for Production only, so a preview deployment (for
@@ -363,9 +421,9 @@ and nothing is redeployed.
 ## Tests
 
 ```
-npm test                              # the search, the Access check, the reader and every route
+npm test                              # the search, both sign-ins, the reader and every route
 python3 -m unittest discover tests    # the uploader, with a stand-in bucket
-npm run browser-test                  # the page in a real browser (needs Playwright)
+npm run browser-test                  # the page in a real browser, behind Access and with the password (needs Playwright)
 ```
 
 They run on `tests/sample_library.json`, a made-up library in the export's format, and
